@@ -1,13 +1,22 @@
 #include "App.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cstring>
+
+#define STBI_ONLY_JPEG
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 #include <etna/Etna.hpp>
 #include <etna/GlobalContext.hpp>
 #include <etna/OneShotCmdMgr.hpp>
 #include <etna/PipelineManager.hpp>
 #include <etna/RenderTargetStates.hpp>
+#include <imgui.h>
+
+#include "gui/ImGuiRenderer.hpp"
 
 
 App::App()
@@ -34,10 +43,9 @@ App::App()
     }
 
     auto& context = etna::get_context();
-    tessellationLimit = std::min(
-        tessellationLimit,
-        static_cast<float>(context.getPhysicalDevice().getProperties().limits.maxTessellationGenerationLevel)
-    );
+    maxTessellationLevel = static_cast<int>(
+        context.getPhysicalDevice().getProperties().limits.maxTessellationGenerationLevel);
+    tessellationLimit = std::min(tessellationLimit, maxTessellationLevel);
 
     osWindow = windowing.createWindow(OsWindow::CreateInfo{
         .resolution = resolution,
@@ -68,6 +76,7 @@ App::App()
     });
 
     GenerateHeightmap();
+    LoadMaterialTextures();
     RecreateSwapchain();
 
     camera.zNear = 0.5f;
@@ -133,6 +142,103 @@ void App::GenerateHeightmap() {
     oneShot->submitAndWait(std::move(cmd));
 }
 
+void App::LoadMaterialTextures() {
+    constexpr std::array paths{
+        GRAPHICS_COURSE_RESOURCES_ROOT "/textures/terrain/grass.jpg",
+        GRAPHICS_COURSE_RESOURCES_ROOT "/textures/terrain/ground.jpg",
+        GRAPHICS_COURSE_RESOURCES_ROOT "/textures/terrain/snow.jpg",
+    };
+    constexpr uint32_t layers = static_cast<uint32_t>(paths.size());
+    int width, height;
+    ETNA_VERIFYF(stbi_info(paths[0], &width, &height, nullptr),
+                 "Cannot read terrain material {}: {}", paths[0], stbi_failure_reason());
+    ETNA_VERIFYF(width > 0 && width == height, "Expected a square terrain material: {}", paths[0]);
+    const auto size = static_cast<uint32_t>(width);
+    const uint32_t mipLevels = std::bit_width(size);
+    const size_t layerBytes = static_cast<size_t>(size) * size * STBI_rgb_alpha;
+
+    auto& context = etna::get_context();
+    auto staging = context.createBuffer({
+        .size = layerBytes * layers,
+        .bufferUsage = vk::BufferUsageFlagBits::eTransferSrc,
+        .memoryUsage = VMA_MEMORY_USAGE_CPU_ONLY,
+        .name = "terrain material upload",
+    });
+    auto* dst = staging.map();
+    for (uint32_t layer = 0; layer < layers; ++layer) {
+        int w, h;
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels{
+            stbi_load(paths[layer], &w, &h, nullptr, STBI_rgb_alpha), stbi_image_free};
+        ETNA_VERIFYF(pixels, "Cannot decode terrain material {}: {}", paths[layer], stbi_failure_reason());
+        ETNA_VERIFYF(w == width && h == height, "Expected a {}x{} material: {}", width, height, paths[layer]);
+        std::memcpy(dst + layer * layerBytes, pixels.get(), layerBytes);
+    }
+    staging.unmap();
+
+    materialTextures = context.createImage({
+        .extent = vk::Extent3D{size, size, 1},
+        .name = "grass, ground and snow albedo",
+        .format = vk::Format::eR8G8B8A8Srgb,
+        .imageUsage = vk::ImageUsageFlagBits::eSampled
+                    | vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+        .layers = layers,
+        .mipLevels = mipLevels,
+    });
+    materialSampler = etna::Sampler({
+        .filter = vk::Filter::eLinear,
+        .addressMode = vk::SamplerAddressMode::eRepeat,
+        .name = "terrain material sampler",
+    });
+
+    auto oneShot = context.createOneShotCmdMgr();
+    auto cmd = oneShot->start();
+    ETNA_CHECK_VK_RESULT(cmd.begin(vk::CommandBufferBeginInfo{}));
+    etna::set_state(cmd, materialTextures.get(), vk::PipelineStageFlagBits2::eCopy,
+                    vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eTransferDstOptimal,
+                    vk::ImageAspectFlagBits::eColor);
+    etna::flush_barriers(cmd);
+    const vk::BufferImageCopy upload{
+        .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, layers},
+        .imageExtent = {size, size, 1},
+    };
+    cmd.copyBufferToImage(staging.get(), materialTextures.get(), vk::ImageLayout::eTransferDstOptimal, upload);
+
+    for (uint32_t mip = 1; mip < mipLevels; ++mip) {
+        etna::set_state(
+            cmd, materialTextures.get(),
+            vk::PipelineStageFlagBits2::eBlit,
+            vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+            vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor,
+            ForceSetState::eTrue
+        );
+        etna::flush_barriers(cmd);
+        int32_t srcSize = size >> (mip - 1);
+        int32_t dstSize = size >> mip;
+        auto region = vk::ImageBlit{
+            .srcSubresource = {vk::ImageAspectFlagBits::eColor, mip - 1, 0, layers},
+            .srcOffsets = std::array{vk::Offset3D{}, vk::Offset3D{srcSize, srcSize, 1}},
+            .dstSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, layers},
+            .dstOffsets = std::array{vk::Offset3D{}, vk::Offset3D{dstSize, dstSize, 1}},
+        };
+        cmd.blitImage(
+            materialTextures.get(),
+            vk::ImageLayout::eGeneral,
+            materialTextures.get(),
+            vk::ImageLayout::eGeneral, region, vk::Filter::eLinear
+        );
+    }
+    etna::set_state(
+        cmd, materialTextures.get(),
+        vk::PipelineStageFlagBits2::eFragmentShader,
+        vk::AccessFlagBits2::eShaderSampledRead,
+        vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::ImageAspectFlagBits::eColor
+    );
+    etna::flush_barriers(cmd);
+    ETNA_CHECK_VK_RESULT(cmd.end());
+    oneShot->submitAndWait(std::move(cmd));
+}
+
 void App::CreatePipelines() {
     auto& pipelineManager = etna::get_context().getPipelineManager();
     etna::GraphicsPipeline::CreateInfo pipelineInfo{
@@ -155,6 +261,7 @@ void App::RecreateSwapchain() {
     auto requested = osWindow->getResolution();
     if (requested.x == 0 || requested.y == 0) return;
 
+    const auto oldFormat = guiRenderer ? vkWindow->getCurrentFormat() : vk::Format::eUndefined;
     auto [w, h] = vkWindow->recreateSwapchain(etna::Window::DesiredProperties{
         .resolution = {requested.x, requested.y},
         .vsync = useVsync,
@@ -170,35 +277,70 @@ void App::RecreateSwapchain() {
         .imageUsage = vk::ImageUsageFlagBits::eDepthStencilAttachment,
     });
     CreatePipelines();
+    if (oldFormat != vkWindow->getCurrentFormat()) {
+        guiRenderer.reset();
+        guiRenderer = std::make_unique<ImGuiRenderer>(vkWindow->getCurrentFormat());
+        ImGuiRenderer::enableImGuiForWindow(osWindow->native());
+    }
+}
+
+void App::DrawSettings() {
+    guiRenderer->nextFrame();
+    ImGui::NewFrame();
+    if (ImGui::Begin("Terrain settings", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        constexpr auto flags = ImGuiSliderFlags_AlwaysClamp;
+        ImGui::SliderFloat("Height scale", &heightScale, 0.0f, 360.0f, "%.0f", flags);
+        ImGui::SliderFloat("Texture tile size", &textureTileSize, 2.0f, 64.0f, "%.1f", flags);
+        ImGui::SliderInt("Max tessellation", &tessellationLimit, 2, maxTessellationLevel, "%d", flags);
+        ImGui::SliderFloat("LOD distance scale", &lodDistanceScale, 256.0f, 16000.0f, "%.0f", flags);
+        ImGui::Checkbox("Wireframe (F)", &wireframe);
+        ImGui::Checkbox("Show LOD (C)", &showLod);
+    }
+    ImGui::End();
+    ImGui::Render();
 }
 
 void App::Update(float dt) {
     auto& keyboard = osWindow->keyboard;
     auto& mouse = osWindow->mouse;
 
-    if (keyboard[KeyboardKey::kEscape] == ButtonState::Rising) osWindow->askToClose();
-    if (keyboard[KeyboardKey::kF] == ButtonState::Rising) wireframe = !wireframe;
-    if (keyboard[KeyboardKey::kC] == ButtonState::Rising) showLod = !showLod;
-    if (mouse[MouseButton::mbRight] == ButtonState::Rising) osWindow->captureMouse = !osWindow->captureMouse;
+    const auto& io = ImGui::GetIO();
+    if (mouse[MouseButton::mbRight] == ButtonState::Rising && (osWindow->captureMouse || !io.WantCaptureMouse))
+        osWindow->captureMouse = !osWindow->captureMouse;
 
     if (osWindow->captureMouse) {
         camera.rotate(mouse.capturedPosDelta.y * 0.12f, mouse.capturedPosDelta.x * 0.12f);
     }
 
-    glm::vec3 direction{0};
-    if (is_held_down(keyboard[KeyboardKey::kW])) direction += camera.forward();
-    if (is_held_down(keyboard[KeyboardKey::kS])) direction -= camera.forward();
-    if (is_held_down(keyboard[KeyboardKey::kD])) direction += camera.right();
-    if (is_held_down(keyboard[KeyboardKey::kA])) direction -= camera.right();
-    if (is_held_down(keyboard[KeyboardKey::kE])) direction.y += 1.0f;
-    if (is_held_down(keyboard[KeyboardKey::kQ])) direction.y -= 1.0f;
+    if (!io.WantCaptureKeyboard) {
+        if (keyboard[KeyboardKey::kEscape] == ButtonState::Rising) osWindow->askToClose();
+        if (keyboard[KeyboardKey::kF] == ButtonState::Rising) wireframe = !wireframe;
+        if (keyboard[KeyboardKey::kC] == ButtonState::Rising) showLod = !showLod;
 
-    const float speed = is_held_down(keyboard[KeyboardKey::kLeftShift]) ? 240.0f : 60.0f;
-    if (glm::length(direction) > 0.0f) camera.move(glm::normalize(direction) * speed * dt);
+        glm::vec3 direction{0};
+        if (is_held_down(keyboard[KeyboardKey::kW])) direction += camera.forward();
+        if (is_held_down(keyboard[KeyboardKey::kS])) direction -= camera.forward();
+        if (is_held_down(keyboard[KeyboardKey::kD])) direction += camera.right();
+        if (is_held_down(keyboard[KeyboardKey::kA])) direction -= camera.right();
+        if (is_held_down(keyboard[KeyboardKey::kE])) direction.y += 1.0f;
+        if (is_held_down(keyboard[KeyboardKey::kQ])) direction.y -= 1.0f;
 
-    pushConstants.viewProjection = camera.projTm(static_cast<float>(resolution.x) / resolution.y) * camera.viewTm();
-    pushConstants.cameraPosition = glm::vec4(camera.position, 1.0f);
-    pushConstants.terrain = {terrainSize, heightScale, tessellationLimit, 8000.0f};
+        const float speed = is_held_down(keyboard[KeyboardKey::kLeftShift]) ? 240.0f : 60.0f;
+        if (glm::length(direction) > 0.0f) camera.move(glm::normalize(direction) * speed * dt);
+    }
+
+    pushConstants = {
+        .viewProjection = camera.projTm(static_cast<float>(resolution.x) / resolution.y) * camera.viewTm(),
+        .cameraPosition = glm::vec4(camera.position, 1.0f),
+        .gridWidth = chunkCount,
+        .chunkSize = chunkSize,
+        .terrainSize = terrainSize,
+        .heightScale = heightScale,
+        .textureTileSize = textureTileSize,
+        .tessellationLimit = static_cast<float>(tessellationLimit),
+        .lodDistanceScale = lodDistanceScale,
+        .showLod = static_cast<uint32_t>(showLod),
+    };
 }
 
 void App::Run() {
@@ -213,8 +355,9 @@ void App::Run() {
 
         auto windowResolution = osWindow->getResolution();
         if (windowResolution.x == 0 || windowResolution.y == 0) continue;
-        if (windowResolution != resolution) RecreateSwapchain();
+        if (!guiRenderer || windowResolution != resolution) RecreateSwapchain();
 
+        DrawSettings();
         Update(dt);
         DrawFrame();
     }
@@ -226,7 +369,11 @@ void App::DrawTerrain(vk::CommandBuffer cmd, vk::Image backbuffer, vk::ImageView
     auto programInfo = etna::get_shader_program("terrain");
     const auto descriptorSet = etna::create_descriptor_set(
         programInfo.getDescriptorLayoutId(0), cmd,
-        {etna::Binding{0, heightmap.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)}}
+        {
+            etna::Binding{0, heightmap.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
+            etna::Binding{1, materialTextures.genBinding(materialSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal,
+                                                         {.type = vk::ImageViewType::e2DArray})},
+        }
     );
     etna::set_state(cmd, indices.get(), vk::PipelineStageFlagBits2::eIndexInput, vk::AccessFlagBits2::eIndexRead);
     etna::flush_barriers(cmd);
@@ -250,19 +397,14 @@ void App::DrawTerrain(vk::CommandBuffer cmd, vk::Image backbuffer, vk::ImageView
     );
     cmd.bindIndexBuffer(indices.get(), 0, vk::IndexType::eUint32);
 
-    for (uint32_t z = 0; z < chunkCount; ++z) {
-        for (uint32_t x = 0; x < chunkCount; ++x) {
-            pushConstants.chunk = {x * chunkSize, z * chunkSize, chunkSize, showLod ? 1.0f : 0.0f};
-            cmd.pushConstants(
-                terrainPipeline.getVkPipelineLayout(),
-                vk::ShaderStageFlagBits::eTessellationControl
-                | vk::ShaderStageFlagBits::eTessellationEvaluation
-                | vk::ShaderStageFlagBits::eFragment,
-                0, sizeof(pushConstants), &pushConstants
-            );
-            cmd.drawIndexed(4, 1, 0, 0, 0);
-        }
-    }
+    cmd.pushConstants(
+        terrainPipeline.getVkPipelineLayout(),
+        vk::ShaderStageFlagBits::eTessellationControl
+        | vk::ShaderStageFlagBits::eTessellationEvaluation
+        | vk::ShaderStageFlagBits::eFragment,
+        0, sizeof(pushConstants), &pushConstants
+    );
+    cmd.drawIndexed(4, chunkCount * chunkCount, 0, 0, 0);
 }
 
 void App::DrawFrame() {
@@ -276,6 +418,8 @@ void App::DrawFrame() {
         ETNA_CHECK_VK_RESULT(currentCmdBuf.begin(vk::CommandBufferBeginInfo{}));
         {
             DrawTerrain(currentCmdBuf, backbuffer, backbufferView);
+            guiRenderer->render(currentCmdBuf, {{0, 0}, {resolution.x, resolution.y}},
+                                backbuffer, backbufferView, ImGui::GetDrawData());
 
             etna::set_state(
                 currentCmdBuf, backbuffer,

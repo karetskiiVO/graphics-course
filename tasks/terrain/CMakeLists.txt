@@ -4,7 +4,9 @@ add_executable(terrain
 )
 
 target_link_libraries(terrain
-  PRIVATE glfw etna glm::glm wsi)
+  PRIVATE glfw etna glm::glm wsi gui)
+
+target_include_directories(terrain SYSTEM PRIVATE "${tinygltf_SOURCE_DIR}")
 
 target_add_shaders(terrain
   shaders/heightmap.comp

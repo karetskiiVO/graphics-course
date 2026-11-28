@@ -3,12 +3,14 @@
 
 #include "terrain.glsl"
 
+layout(set = 0, binding = 1) uniform sampler2DArray materialTextures;
+
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in float lod;
 layout(location = 0) out vec4 outColor;
 
 void main() {
-    float stepSize = pc.terrain.x / float(textureSize(heightmap, 0).x - 1);
+    float stepSize = pc.terrainSize / float(textureSize(heightmap, 0).x - 1);
     vec2 position = worldPosition.xz;
     float left = SampleHeight(position - vec2(stepSize, 0.0));
     float right = SampleHeight(position + vec2(stepSize, 0.0));
@@ -16,14 +18,16 @@ void main() {
     float up = SampleHeight(position + vec2(0.0, stepSize));
     vec3 normal = normalize(vec3(left - right, 2.0 * stepSize, down - up));
 
-    vec3 grass = vec3(0.16, 0.29, 0.075);
-    vec3 rock = vec3(0.32, 0.28, 0.23);
-    vec3 snow = vec3(0.82, 0.86, 0.87);
-    vec3 albedo = mix(rock, grass, smoothstep(0.55, 0.9, normal.y));
-    albedo = mix(albedo, snow, smoothstep(105.0, 135.0, worldPosition.y) * smoothstep(0.6, 0.95, normal.y));
+    vec2 materialUV = worldPosition.xz / pc.textureTileSize;
+    vec3 grass = texture(materialTextures, vec3(materialUV, 0)).rgb;
+    vec3 ground = texture(materialTextures, vec3(materialUV, 1)).rgb;
+    vec3 snow = texture(materialTextures, vec3(materialUV, 2)).rgb;
+    float grassCover = smoothstep(40.0, 65.0, worldPosition.y) * smoothstep(0.92, 0.98, normal.y);
+    float snowCover = smoothstep(90.0, 110.0, worldPosition.y) * smoothstep(0.88, 0.97, normal.y);
+    vec3 albedo = mix(mix(ground, grass, grassCover), snow, snowCover);
 
-    if (pc.chunk.w > 0.5) {
-        float level = clamp(log2(lod) / log2(pc.terrain.z), 0.0, 1.0);
+    if (pc.showLod != 0u) {
+        float level = clamp(log2(lod) / log2(pc.tessellationLimit), 0.0, 1.0);
         albedo = mix(vec3(0.04, 0.2, 0.8), vec3(0.95, 0.15, 0.03), level);
     }
 
