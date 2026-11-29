@@ -25,6 +25,7 @@ public:
 
 private:
     void GenerateHeightmap();
+    void LoadMaterialTextures();
     std::vector<float> ReadHeightmap();
     void CreatePipelines();
     void CreateGBuffer();
@@ -43,7 +44,6 @@ private:
     static constexpr uint32_t chunkCount = 32;
     static constexpr float chunkSize = 32.0f;
     static constexpr float terrainSize = chunkCount * chunkSize;
-    static constexpr float heightScale = 180.0f;
     static constexpr vk::Format depthFormat = vk::Format::eD32Sfloat;
     static constexpr uint32_t benchmarkWarmup = 60;
     static constexpr uint32_t benchmarkSamples = 240;
@@ -56,7 +56,11 @@ private:
     bool wideGBuffer = false;
     bool wireframe = false;
     bool showLod = false;
-    float tessellationLimit = 64.0f;
+    float heightScale = 180.0f;
+    float textureTileSize = 16.0f;
+    int maxTessellationLevel = 64;
+    int tessellationLimit = 64;
+    float lodDistanceScale = 8000.0f;
     Camera camera;
     RockSettings rockSettings;
     std::unique_ptr<RockScatter> scatter;
@@ -71,6 +75,8 @@ private:
     etna::Sampler sampler;
     etna::Sampler gbufferSampler;
     etna::Image heightmap;
+    etna::Image materialTextures;
+    etna::Sampler materialSampler;
     etna::Image depth;
     etna::Buffer indices;
     etna::Buffer lightingBuffer;
@@ -107,8 +113,14 @@ private:
     struct PushConstants {
         glm::mat4 viewProjection;
         glm::vec4 cameraPosition;
-        glm::vec4 chunk;
-        glm::vec4 terrain;
+        uint32_t gridWidth;
+        float chunkSize;
+        float terrainSize;
+        float heightScale;
+        float textureTileSize;
+        float tessellationLimit;
+        float lodDistanceScale;
+        uint32_t showLod;
     };
 
     PushConstants pushConstants{};

@@ -8,7 +8,7 @@
 #include <etna/Image.hpp>
 #include <etna/Sampler.hpp>
 
-#include "RockScatter.hpp"
+#include "../instancing/RockScatter.hpp"
 
 
 class RockModel {
@@ -16,7 +16,7 @@ public:
     void Load(const std::filesystem::path& path);
     void CreatePipelines(const std::array<vk::Format, 2>& colorFormats, vk::Format depthFormat);
     void UploadInstances(vk::CommandBuffer cmd, std::span<const RockInstance> instances);
-    void Draw(vk::CommandBuffer cmd, const glm::mat4& viewProjection, bool depthOnly);
+    void Draw(vk::CommandBuffer cmd, const glm::mat4& viewProjection, glm::vec3 camera, bool depthOnly);
 
     RockBounds GetBounds() const { return bounds; }
     uint32_t GetInstanceCount() const { return instanceCount; }

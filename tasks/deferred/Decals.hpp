@@ -14,7 +14,8 @@ class RockScatter;
 
 class Decals {
 public:
-    void Load(const RockScatter& scatter);
+    void Load();
+    void UpdateProjectors(vk::CommandBuffer cmd, const RockScatter& scatter, float heightScale);
     void CreatePipeline(const std::array<vk::Format, 2>& formats);
     void DrawGui();
     void Draw(
@@ -30,7 +31,10 @@ private:
     etna::Image normalRoughness;
     etna::Sampler sampler;
     etna::Buffer projectors;
+    float projectorHeightScale = -1.0f;
+    float projectorSizeScale = -1.0f;
     etna::GraphicsPipeline pipeline;
+    float sizeScale = 1.0f;
     float opacity = 0.85f;
     float strength = 1.0f;
 };
