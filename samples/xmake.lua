@@ -1,4 +1,4 @@
-target("shadowmap")
+target("shadowmap_sample")
     set_kind("binary")
     set_target_layout("samples/shadowmap")
     add_files("shadowmap/*.cpp")
