@@ -6,6 +6,8 @@
 #include <tiny_gltf.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -144,37 +146,69 @@ void RockModel::Load(const std::filesystem::path& path) {
     material = {pbr.roughnessFactor, pbr.metallicFactor, sourceMaterial.normalTexture.scale, 1};
     auto uploadTexture = [&](int textureIndex, vk::Format format, const char* name) {
         const auto& image = model.images.at(model.textures.at(textureIndex).source);
-        if (image.bits != 8 || image.component < 3 || image.component > 4) throw std::runtime_error("Expected 8-bit rock texture");
-        std::vector<uint8_t> rgba(static_cast<std::size_t>(image.width) * image.height * 4);
-        for (std::size_t i = 0; i < rgba.size() / 4; ++i) {
-            for (int channel = 0; channel < 3; ++channel) rgba[4 * i + channel] = image.image[i * image.component + channel];
-            rgba[4 * i + 3] = 255;
+        if (image.bits != 8 || image.component < 3 || image.component > 4 || image.width <= 0 || image.height <= 0) {
+            throw std::runtime_error("Expected an 8-bit RGB or RGBA rock texture");
         }
+        const auto pixelCount = static_cast<std::size_t>(image.width) * image.height;
+        if (image.image.size() != pixelCount * image.component) throw std::runtime_error("Invalid rock texture size");
+        auto staging = context.createBuffer({
+            .size = pixelCount * 4,
+            .bufferUsage = vk::BufferUsageFlagBits::eTransferSrc,
+            .memoryUsage = VMA_MEMORY_USAGE_CPU_ONLY,
+            .name = "rock texture upload",
+        });
+        auto* pixels = staging.map();
+        if (image.component == 4) {
+            std::memcpy(pixels, image.image.data(), image.image.size());
+        } else {
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                std::memcpy(pixels + 4 * i, image.image.data() + 3 * i, 3);
+                pixels[4 * i + 3] = std::byte{255};
+            }
+        }
+        staging.unmap();
+
+        const uint32_t mipLevels = std::bit_width(static_cast<uint32_t>(std::max(image.width, image.height)));
         auto texture = context.createImage({
             .extent = {static_cast<uint32_t>(image.width), static_cast<uint32_t>(image.height), 1},
             .name = name,
             .format = format,
-            .imageUsage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
-        });
-        auto upload = context.createBuffer({
-            .size = rgba.size(),
-            .bufferUsage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst,
-            .name = "rock texture upload",
+            .imageUsage = vk::ImageUsageFlagBits::eSampled |
+                          vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst,
+            .mipLevels = mipLevels,
         });
         auto textureCmd = oneShot->start();
         ETNA_CHECK_VK_RESULT(textureCmd.begin(vk::CommandBufferBeginInfo{}));
-        UploadBuffer(textureCmd, upload, rgba.data(), rgba.size(), vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead);
-        etna::set_state(textureCmd, texture.get(), vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite,
-                        vk::ImageLayout::eTransferDstOptimal, vk::ImageAspectFlagBits::eColor);
+        etna::set_state(textureCmd, texture.get(), vk::PipelineStageFlagBits2::eCopy,
+                        vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eTransferDstOptimal,
+                        vk::ImageAspectFlagBits::eColor);
         etna::flush_barriers(textureCmd);
-        textureCmd.copyBufferToImage(upload.get(), texture.get(), vk::ImageLayout::eTransferDstOptimal, {
-            vk::BufferImageCopy{
-                .imageSubresource = {.aspectMask = vk::ImageAspectFlagBits::eColor, .layerCount = 1},
-                .imageExtent = texture.getExtent(),
-            },
-        });
-        etna::set_state(textureCmd, texture.get(), vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eShaderSampledRead,
-                        vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageAspectFlagBits::eColor);
+        const vk::BufferImageCopy upload{
+            .imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+            .imageExtent = texture.getExtent(),
+        };
+        textureCmd.copyBufferToImage(staging.get(), texture.get(), vk::ImageLayout::eTransferDstOptimal, upload);
+
+        vk::Offset3D srcEnd{image.width, image.height, 1};
+        for (uint32_t mip = 1; mip < mipLevels; ++mip) {
+            etna::set_state(textureCmd, texture.get(), vk::PipelineStageFlagBits2::eBlit,
+                            vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite,
+                            vk::ImageLayout::eGeneral, vk::ImageAspectFlagBits::eColor, ForceSetState::eTrue);
+            etna::flush_barriers(textureCmd);
+            const vk::Offset3D dstEnd{std::max(1, srcEnd.x / 2), std::max(1, srcEnd.y / 2), 1};
+            const vk::ImageBlit region{
+                .srcSubresource = {vk::ImageAspectFlagBits::eColor, mip - 1, 0, 1},
+                .srcOffsets = std::array{vk::Offset3D{}, srcEnd},
+                .dstSubresource = {vk::ImageAspectFlagBits::eColor, mip, 0, 1},
+                .dstOffsets = std::array{vk::Offset3D{}, dstEnd},
+            };
+            textureCmd.blitImage(texture.get(), vk::ImageLayout::eGeneral, texture.get(),
+                                 vk::ImageLayout::eGeneral, region, vk::Filter::eLinear);
+            srcEnd = dstEnd;
+        }
+        etna::set_state(textureCmd, texture.get(), vk::PipelineStageFlagBits2::eFragmentShader,
+                        vk::AccessFlagBits2::eShaderSampledRead, vk::ImageLayout::eShaderReadOnlyOptimal,
+                        vk::ImageAspectFlagBits::eColor);
         etna::flush_barriers(textureCmd);
         ETNA_CHECK_VK_RESULT(textureCmd.end());
         oneShot->submitAndWait(std::move(textureCmd));
@@ -187,7 +221,6 @@ void RockModel::Load(const std::filesystem::path& path) {
         .filter = vk::Filter::eLinear,
         .addressMode = vk::SamplerAddressMode::eRepeat,
         .name = "rock material sampler",
-        .maxLod = 0.0f,
     });
     spdlog::info("Loaded {}: {} vertices, {} triangles", path.filename().string(), vertexData.size(), indexCount / 3);
 }
@@ -228,9 +261,8 @@ void RockModel::Draw(vk::CommandBuffer cmd, const glm::mat4& viewProjection, glm
             etna::Binding{1, albedo.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
             etna::Binding{2, normal.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
             etna::Binding{3, arm.genBinding(sampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-        }
+        }, BarrierBehavior::eSuppressBarriers
     );
-    // UploadInstances and startup texture uploads leave these resources in read-only states.
     cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.getVkPipeline());
     cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.getVkPipelineLayout(), 0, {descriptorSet.getVkSet()}, {});
     cmd.bindVertexBuffers(0, {vertices.get()}, {0});

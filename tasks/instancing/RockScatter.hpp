@@ -27,18 +27,17 @@ struct RockSettings {
 
 class RockScatter {
 public:
-    RockScatter(std::vector<float> heights, uint32_t size, float worldSize, float heightScale);
+    RockScatter(std::vector<float> heights, uint32_t size, float worldSize);
 
     float SampleHeight(glm::vec2 position) const;
     static bool IsVisible(const glm::mat4& viewProjection, glm::vec3 center, float radius);
     std::array<std::vector<RockInstance>, 2> Generate(
         glm::vec3 camera, const glm::mat4& viewProjection,
-        const RockSettings& settings, const std::array<RockBounds, 2>& bounds
+        const RockSettings& settings, const std::array<RockBounds, 2>& bounds, float heightScale
     ) const;
 
 private:
     std::vector<float> heights;
     uint32_t size;
     float worldSize;
-    float heightScale;
 };

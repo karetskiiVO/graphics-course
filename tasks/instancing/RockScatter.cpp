@@ -38,11 +38,10 @@ bool Intersects(const std::array<glm::vec4, 6>& planes, glm::vec3 center, float 
 
 }
 
-RockScatter::RockScatter(std::vector<float> values, uint32_t resolution, float extent, float scale)
+RockScatter::RockScatter(std::vector<float> values, uint32_t resolution, float extent)
     : heights{std::move(values)}
     , size{resolution}
     , worldSize{extent}
-    , heightScale{scale}
 {
     if (size < 2 || heights.size() != static_cast<std::size_t>(size) * size || worldSize <= 0) {
         throw std::invalid_argument("Invalid rock placement heightmap");
@@ -57,7 +56,7 @@ float RockScatter::SampleHeight(glm::vec2 position) const {
     const auto nextZ = std::min(z + 1, size - 1);
     const float a = glm::mix(heights[z * size + x], heights[z * size + nextX], texel.x - x);
     const float b = glm::mix(heights[nextZ * size + x], heights[nextZ * size + nextX], texel.x - x);
-    return glm::mix(a, b, texel.y - z) * heightScale;
+    return glm::mix(a, b, texel.y - z);
 }
 
 bool RockScatter::IsVisible(const glm::mat4& viewProjection, glm::vec3 center, float radius) {
@@ -66,7 +65,7 @@ bool RockScatter::IsVisible(const glm::mat4& viewProjection, glm::vec3 center, f
 
 std::array<std::vector<RockInstance>, 2> RockScatter::Generate(
     glm::vec3 camera, const glm::mat4& viewProjection,
-    const RockSettings& settings, const std::array<RockBounds, 2>& bounds
+    const RockSettings& settings, const std::array<RockBounds, 2>& bounds, float heightScale
 ) const {
     std::array<std::vector<RockInstance>, 2> result;
     if (settings.density <= 0.0f || settings.drawDistance <= 0.0f) return result;
@@ -91,16 +90,18 @@ std::array<std::vector<RockInstance>, 2> RockScatter::Generate(
             const glm::vec2 position{(x + Random(cell, 1)) * spacing, (z + Random(cell, 2)) * spacing};
             if (position.x > worldSize || position.y > worldSize) continue;
 
-            const float height = SampleHeight(position);
-            const float weight = glm::smoothstep(20.0f, 45.0f, height) * (1.0f - glm::smoothstep(110.0f, 145.0f, height));
+            const float normalizedHeight = SampleHeight(position);
+            const float height = normalizedHeight * heightScale;
+            const float weight = glm::smoothstep(20.0f / 180.0f, 45.0f / 180.0f, normalizedHeight)
+                               * (1.0f - glm::smoothstep(110.0f / 180.0f, 145.0f / 180.0f, normalizedHeight));
             if (Random(cell, 3) >= settings.density * weight) continue;
 
             const auto model = Hash(cell) & 1u;
             const float scale = glm::mix(settings.minSize, settings.maxSize, Random(cell, 4));
             const glm::vec3 normal = glm::normalize(glm::vec3{
-                SampleHeight(position - glm::vec2{1, 0}) - SampleHeight(position + glm::vec2{1, 0}),
+                heightScale * (SampleHeight(position - glm::vec2{1, 0}) - SampleHeight(position + glm::vec2{1, 0})),
                 2.0f,
-                SampleHeight(position - glm::vec2{0, 1}) - SampleHeight(position + glm::vec2{0, 1}),
+                heightScale * (SampleHeight(position - glm::vec2{0, 1}) - SampleHeight(position + glm::vec2{0, 1})),
             });
             const auto tilt = glm::normalize(glm::quat{1.0f + normal.y, normal.z, 0.0f, -normal.x});
             const auto rotation = tilt * glm::angleAxis(Random(cell, 5) * glm::two_pi<float>(), glm::vec3{0, 1, 0});
