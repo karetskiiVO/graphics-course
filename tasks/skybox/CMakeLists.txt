@@ -4,24 +4,21 @@ add_executable(skybox
   Skybox.cpp
   ../deferred/Decals.cpp
   ../deferred/RockModel.cpp
-  ../deferred/RockScatter.cpp
+  ../instancing/RockScatter.cpp
 )
 
 target_include_directories(skybox PRIVATE ../deferred)
-target_compile_definitions(skybox PRIVATE DEFERRED_SHADERS_ROOT=SKYBOX_SHADERS_ROOT)
-target_link_libraries(skybox
-  PRIVATE glfw etna glm::glm wsi gui tinygltf)
+target_link_libraries(skybox PRIVATE glfw etna glm::glm wsi gui tinygltf)
+
+add_dependencies(skybox terrain_shaders deferred_shaders deferred_rock_vertex)
+get_target_property(terrain_build_dir terrain BINARY_DIR)
+get_target_property(deferred_build_dir deferred BINARY_DIR)
+target_compile_definitions(skybox PRIVATE
+  TERRAIN_SHADERS_ROOT="${terrain_build_dir}/shaders/"
+  DEFERRED_SHADERS_ROOT="${deferred_build_dir}/shaders/"
+)
 
 target_add_shaders(skybox
-  shaders/heightmap.comp
-  shaders/terrain.vert
-  shaders/terrain.tesc
-  shaders/terrain.tese
-  shaders/terrain.frag
-  shaders/rocks.vert
-  shaders/rocks.frag
-  shaders/fullscreen.vert
-  shaders/decals.frag
   shaders/lighting.frag
   shaders/sky_bake.comp
   shaders/sky_noise.comp

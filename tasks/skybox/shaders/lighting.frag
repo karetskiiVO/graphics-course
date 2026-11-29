@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 
-#include "gbuffer.glsl"
+#include "../../deferred/shaders/gbuffer.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D albedoRoughness;
 layout(set = 0, binding = 1) uniform sampler2D normalMetallicAo;
