@@ -1,0 +1,15 @@
+target("shadowmap")
+    set_kind("binary")
+    set_target_layout("tasks/shadowmap")
+    add_files("main.cpp", "App.cpp", "ShadowMap.cpp", "ShadowRocks.cpp", "../skybox/Skybox.cpp")
+    add_files("../deferred/Decals.cpp", "../deferred/RockModel.cpp", "../instancing/RockScatter.cpp")
+    add_includedirs("../deferred", "../skybox")
+    add_deps("wsi", "gui", "etna")
+    add_packages("glfw", "glm", "imgui", "tinygltf", {public = false})
+    add_deps("skybox", {inherit = false})
+    for _, task in ipairs({"terrain", "deferred", "skybox"}) do
+        local shaders = path.join(os.projectdir(), "build", "tasks", task, "shaders")
+        add_defines(task:upper() .. '_SHADERS_ROOT="' .. shaders:gsub("\\", "/") .. '/"')
+    end
+    compile_shaders("shaders")
+target_end()
