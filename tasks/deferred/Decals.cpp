@@ -21,6 +21,10 @@ struct Placement {
     glm::vec3 halfSize;
     float rotation;
 };
+struct Projector {
+    glm::mat4 localToWorld;
+    glm::mat4 worldToLocal;
+};
 constexpr std::array placements{
     Placement{{632, 776}, {1.9f, 4, 1.9f}, 0.36f},
     Placement{{612, 767}, {2.3f, 5, 2.3f}, -0.75f},
@@ -31,7 +35,7 @@ constexpr std::array placements{
 
 void Decals::Load() {
     etna::create_program("projective decals", {
-        DEFERRED_SHADERS_ROOT "fullscreen.vert.spv",
+        DEFERRED_SHADERS_ROOT "decals.vert.spv",
         DEFERRED_SHADERS_ROOT "decals.frag.spv",
     });
 
@@ -71,7 +75,7 @@ void Decals::Load() {
         .maxLod = 0.0f,
     });
     projectors = context.createBuffer({
-        .size = sizeof(glm::mat4) * placements.size(),
+        .size = sizeof(Projector) * placements.size(),
         .bufferUsage = vk::BufferUsageFlagBits::eUniformBuffer | vk::BufferUsageFlagBits::eTransferDst,
         .name = "decal projectors",
     });
@@ -116,7 +120,7 @@ void Decals::Load() {
 void Decals::UpdateProjectors(vk::CommandBuffer cmd, const RockScatter& scatter, float heightScale) {
     if (heightScale == projectorHeightScale && sizeScale == projectorSizeScale) return;
 
-    std::array<glm::mat4, placements.size()> worldToLocal;
+    std::array<Projector, placements.size()> transforms;
     for (std::size_t i = 0; i < placements.size(); ++i) {
         const auto& [position, halfSize, rotation] = placements[i];
         const glm::vec3 center{position.x, heightScale * scatter.SampleHeight(position), position.y};
@@ -124,13 +128,17 @@ void Decals::UpdateProjectors(vk::CommandBuffer cmd, const RockScatter& scatter,
         const auto localToWorld = glm::translate(glm::mat4{1}, center)
             * glm::rotate(glm::mat4{1}, rotation, glm::vec3{0, 1, 0})
             * glm::scale(glm::mat4{1}, scaledHalfSize);
-        worldToLocal[i] = glm::inverse(localToWorld);
+        transforms[i] = {localToWorld, glm::inverse(localToWorld)};
     }
 
     etna::set_state(cmd, projectors.get(), vk::PipelineStageFlagBits2::eAllTransfer, vk::AccessFlagBits2::eTransferWrite);
     etna::flush_barriers(cmd);
-    cmd.updateBuffer(projectors.get(), 0, sizeof(worldToLocal), worldToLocal.data());
-    etna::set_state(cmd, projectors.get(), vk::PipelineStageFlagBits2::eFragmentShader, vk::AccessFlagBits2::eUniformRead);
+    cmd.updateBuffer(projectors.get(), 0, sizeof(transforms), transforms.data());
+    etna::set_state(
+        cmd, projectors.get(),
+        vk::PipelineStageFlagBits2::eVertexShader | vk::PipelineStageFlagBits2::eFragmentShader,
+        vk::AccessFlagBits2::eUniformRead
+    );
     etna::flush_barriers(cmd);
     projectorHeightScale = heightScale;
     projectorSizeScale = sizeScale;
@@ -142,6 +150,10 @@ void Decals::CreatePipeline(const std::array<vk::Format, 2>& formats) {
             | vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA,
     };
     pipeline = etna::get_context().getPipelineManager().createGraphicsPipeline("projective decals", {
+        .rasterizationConfig = {
+            .cullMode = vk::CullModeFlagBits::eFront,
+            .frontFace = vk::FrontFace::eCounterClockwise,
+        },
         .blendingConfig = {.attachments = {attachment, attachment}},
         .depthConfig = {.depthTestEnable = vk::False, .depthWriteEnable = vk::False},
         .fragmentShaderOutput = {.colorAttachmentFormats = {formats[0], formats[1]}},
@@ -181,6 +193,9 @@ void Decals::Draw(
         vk::PipelineBindPoint::eGraphics, pipeline.getVkPipelineLayout(),
         0, {descriptorSet.getVkSet()}, {}
     );
-    cmd.pushConstants(pipeline.getVkPipelineLayout(), vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants), &constants);
-    cmd.draw(3, 1, 0, 0);
+    cmd.pushConstants(
+        pipeline.getVkPipelineLayout(), vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+        0, sizeof(constants), &constants
+    );
+    cmd.draw(36, static_cast<uint32_t>(placements.size()), 0, 0);
 }

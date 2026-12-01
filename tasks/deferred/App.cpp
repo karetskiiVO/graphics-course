@@ -40,6 +40,18 @@ constexpr ImageState colorWrite{
     vk::PipelineStageFlagBits2::eColorAttachmentOutput,
     vk::AccessFlagBits2::eColorAttachmentWrite,
 };
+constexpr ImageState colorLoad{
+    colorWrite.layout, colorWrite.stages, colorWrite.access | vk::AccessFlagBits2::eColorAttachmentRead,
+};
+constexpr ImageState copySource{
+    vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferRead,
+};
+constexpr ImageState copyDestination{
+    vk::ImageLayout::eTransferDstOptimal, vk::PipelineStageFlagBits2::eCopy, vk::AccessFlagBits2::eTransferWrite,
+};
+constexpr ImageState decalWrites{
+    colorWrite.layout, colorWrite.stages | copyDestination.stages, colorWrite.access | copyDestination.access,
+};
 constexpr ImageState sampled{
     vk::ImageLayout::eShaderReadOnlyOptimal,
     vk::PipelineStageFlagBits2::eFragmentShader,
@@ -488,16 +500,18 @@ void App::DrawGui() {
 void App::CreateGBuffer() {
     auto& context = etna::get_context();
     auto format = wideGBuffer ? vk::Format::eR32G32B32A32Sfloat : vk::Format::eR8G8B8A8Unorm;
-    auto createImage = [&](const char* name) {
+    auto createImage = [&](const char* name, vk::ImageUsageFlagBits copyUsage) {
         return context.createImage({
             .extent = vk::Extent3D{resolution.x, resolution.y, 1},
             .name = name,
             .format = format,
-            .imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+            .imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled | copyUsage,
         });
     };
-    gbuffer = {createImage("G-buffer albedo and roughness"), createImage("G-buffer normal and material")};
-    decalBuffer = {createImage("Decal albedo and roughness"), createImage("Decal normal and material")};
+    constexpr auto src = vk::ImageUsageFlagBits::eTransferSrc;
+    constexpr auto dst = vk::ImageUsageFlagBits::eTransferDst;
+    gbuffer = {createImage("G-buffer albedo and roughness", src), createImage("G-buffer normal and material", src)};
+    decalBuffer = {createImage("Decal albedo and roughness", dst), createImage("Decal normal and material", dst)};
     CreatePipelines();
 }
 
@@ -664,17 +678,33 @@ void App::DrawGeometry(vk::CommandBuffer cmd) {
 
 void App::DrawLighting(vk::CommandBuffer cmd, vk::Image backbuffer, vk::ImageView backbufferView) {
     const vk::Rect2D rect{{0, 0}, {resolution.x, resolution.y}};
+    const bool renderDecals = decals.IsEnabled();
+    const auto geometryRead = renderDecals ? copySource : sampled;
     TransitionImages(cmd, {
         ImageBarrier(depth, depthLoad, sampled),
-        ImageBarrier(gbuffer.albedoRoughness, colorWrite, sampled),
-        ImageBarrier(gbuffer.normalMaterial, colorWrite, sampled),
+        ImageBarrier(gbuffer.albedoRoughness, colorWrite, geometryRead),
+        ImageBarrier(gbuffer.normalMaterial, colorWrite, geometryRead),
     });
 
     const GBuffer* surface = &gbuffer;
-    if (decals.IsEnabled()) {
+    if (renderDecals) {
         TransitionImages(cmd, {
-            ImageBarrier(decalBuffer.albedoRoughness, discarded, colorWrite),
-            ImageBarrier(decalBuffer.normalMaterial, discarded, colorWrite),
+            ImageBarrier(decalBuffer.albedoRoughness, discarded, copyDestination),
+            ImageBarrier(decalBuffer.normalMaterial, discarded, copyDestination),
+        });
+        const vk::ImageSubresourceLayers layer{vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        const vk::ImageCopy region{.srcSubresource = layer, .dstSubresource = layer, .extent = {resolution.x, resolution.y, 1}};
+        cmd.copyImage(
+            gbuffer.albedoRoughness.get(), copySource.layout, decalBuffer.albedoRoughness.get(), copyDestination.layout, {region}
+        );
+        cmd.copyImage(
+            gbuffer.normalMaterial.get(), copySource.layout, decalBuffer.normalMaterial.get(), copyDestination.layout, {region}
+        );
+        TransitionImages(cmd, {
+            ImageBarrier(gbuffer.albedoRoughness, copySource, sampled),
+            ImageBarrier(gbuffer.normalMaterial, copySource, sampled),
+            ImageBarrier(decalBuffer.albedoRoughness, copyDestination, colorLoad),
+            ImageBarrier(decalBuffer.normalMaterial, copyDestination, colorLoad),
         });
         {
             auto renderTargets = etna::RenderTargetState(
@@ -684,12 +714,12 @@ void App::DrawLighting(vk::CommandBuffer cmd, vk::Image backbuffer, vk::ImageVie
                     {
                         .image = decalBuffer.albedoRoughness.get(),
                         .view = decalBuffer.albedoRoughness.getView({}),
-                        .loadOp = vk::AttachmentLoadOp::eDontCare,
+                        .loadOp = vk::AttachmentLoadOp::eLoad,
                     },
                     {
                         .image = decalBuffer.normalMaterial.get(),
                         .view = decalBuffer.normalMaterial.getView({}),
-                        .loadOp = vk::AttachmentLoadOp::eDontCare,
+                        .loadOp = vk::AttachmentLoadOp::eLoad,
                     },
                 },
                 {},
@@ -705,8 +735,8 @@ void App::DrawLighting(vk::CommandBuffer cmd, vk::Image backbuffer, vk::ImageVie
             );
         }
         TransitionImages(cmd, {
-            ImageBarrier(decalBuffer.albedoRoughness, colorWrite, sampled),
-            ImageBarrier(decalBuffer.normalMaterial, colorWrite, sampled),
+            ImageBarrier(decalBuffer.albedoRoughness, decalWrites, sampled),
+            ImageBarrier(decalBuffer.normalMaterial, decalWrites, sampled),
         });
         surface = &decalBuffer;
     }

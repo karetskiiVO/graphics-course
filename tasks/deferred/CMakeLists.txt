@@ -30,6 +30,7 @@ target_add_shaders(deferred
   shaders/terrain.frag
   shaders/rocks.frag
   shaders/fullscreen.vert
+  shaders/decals.vert
   shaders/decals.frag
   shaders/lighting.frag
 )
