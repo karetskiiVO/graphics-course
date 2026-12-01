@@ -1,0 +1,53 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tonemapping.glsl"
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) readonly buffer LuminanceRange {
+    uint minimum;
+    uint maximum;
+} bounds;
+layout(std430, set = 0, binding = 1) readonly buffer Histogram {
+    uint bins[binCount];
+} histogram;
+layout(std430, set = 0, binding = 2) buffer ToneCurve {
+    float cdf[binCount];
+    float logExposure;
+} curve;
+layout(push_constant) uniform Settings {
+    float blend;
+    uint resetExposure;
+} settings;
+
+shared uint cumulative[128];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint count = lane < binCount ? histogram.bins[lane] : 0u;
+    cumulative[lane] = count;
+    barrier();
+    for (uint stride = 1u; stride < gl_WorkGroupSize.x; stride *= 2u) {
+        uint previous = lane >= stride ? cumulative[lane - stride] : 0u;
+        barrier();
+        cumulative[lane] += previous;
+        barrier();
+    }
+
+    float total = float(cumulative[binCount - 1u]);
+    if (lane < binCount) curve.cdf[lane] = float(cumulative[lane]) / max(total, 1.0);
+
+    if (lane == 0u) {
+        float medianRank = 0.5 * total;
+        uint bin = 0u;
+        while (bin < binCount - 1u && float(cumulative[bin]) < medianRank) ++bin;
+        float lowerCount = bin == 0u ? 0.0 : float(cumulative[bin - 1u]);
+        float fraction = (medianRank - lowerCount) / max(float(cumulative[bin]) - lowerCount, 1.0);
+        float logMin = LogLuminance(uintBitsToFloat(bounds.minimum));
+        float logMax = LogLuminance(uintBitsToFloat(bounds.maximum));
+        float logMedian = mix(logMin, logMax, (float(bin) + fraction) / float(binCount));
+        float target = clamp(log2(0.18) - logMedian, -8.0, 8.0);
+        curve.logExposure = settings.resetExposure != 0u
+            ? target
+            : mix(curve.logExposure, target, settings.blend);
+    }
+}

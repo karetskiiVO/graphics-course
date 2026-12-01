@@ -2,6 +2,7 @@
 
 #include <backends/imgui_impl_vulkan.h>
 #include <backends/imgui_impl_glfw.h>
+#include <etna/Etna.hpp>
 #include <etna/GlobalContext.hpp>
 #include <etna/RenderTargetStates.hpp>
 #include <etna/Profiling.hpp>
@@ -119,11 +120,18 @@ void ImGuiRenderer::render(
 {
   ETNA_PROFILE_GPU(cmd_buf, renderGui)
 
+  if (etna::get_context().shouldGenerateBarriersWhen(BarrierBehavior::eDefault))
+  {
+    etna::set_state(
+      cmd_buf, image, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite,
+      vk::ImageLayout::eColorAttachmentOptimal, vk::ImageAspectFlagBits::eColor, ForceSetState::eTrue);
+  }
   etna::RenderTargetState renderTargets(
     cmd_buf,
     rect,
     {{.image = image, .view = image_view, .loadOp = vk::AttachmentLoadOp::eLoad}},
-    {});
+    {}, BarrierBehavior::eSuppressBarriers);
 
   ImGui_ImplVulkan_RenderDrawData(im_draw_data, cmd_buf);
 }
@@ -137,4 +145,5 @@ void ImGuiRenderer::cleanupImGui()
 ImGuiRenderer::~ImGuiRenderer()
 {
   cleanupImGui();
+  ImGui::DestroyContext(context);
 }

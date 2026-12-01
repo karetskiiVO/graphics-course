@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tonemapping.glsl"
+
+layout(local_size_x = groupWidth, local_size_y = groupWidth) in;
+layout(set = 0, binding = 0) uniform sampler2D hdr;
+layout(std430, set = 0, binding = 1) readonly buffer LuminanceRange {
+    uint minimum;
+    uint maximum;
+} bounds;
+layout(std430, set = 0, binding = 2) buffer Histogram {
+    uint bins[binCount];
+} histogram;
+layout(push_constant) uniform Settings {
+    uint useShared;
+} settings;
+
+shared uint localBins[binCount];
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    bool inside = all(lessThan(pixel, textureSize(hdr, 0)));
+    uint bin = 0u;
+    if (inside) {
+        float logValue = LogLuminance(Luminance(texelFetch(hdr, pixel, 0).rgb));
+        float logMin = LogLuminance(uintBitsToFloat(bounds.minimum));
+        float logMax = LogLuminance(uintBitsToFloat(bounds.maximum));
+        bin = min(uint(BinPosition(logValue, logMin, logMax)), binCount - 1u);
+    }
+    if (settings.useShared == 0u) {
+        if (inside) atomicAdd(histogram.bins[bin], 1u);
+        return;
+    }
+
+    uint lane = gl_LocalInvocationIndex;
+    if (lane < binCount) localBins[lane] = 0u;
+    barrier();
+    if (inside) atomicAdd(localBins[bin], 1u);
+    barrier();
+    if (lane < binCount && localBins[lane] != 0u)
+        atomicAdd(histogram.bins[lane], localBins[lane]);
+}

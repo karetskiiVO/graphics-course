@@ -1,0 +1,37 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D shadowDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2DArray filteredMoments;
+
+const float weights[3] = float[3](0.125, 0.75, 0.125);
+shared vec2 tile[18][18];
+shared vec2 horizontal[18][16];
+
+void main() {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16;
+    ivec2 extent = textureSize(shadowDepth, 0);
+    for (int i = int(gl_LocalInvocationIndex); i < 18 * 18; i += 16 * 16) {
+        ivec2 p = ivec2(i % 18, i / 18);
+        ivec2 uv = clamp(origin + p - 1, ivec2(0), extent - 1);
+        float z = 0.5 - texelFetch(shadowDepth, uv, 0).r;
+        tile[p.y][p.x] = vec2(z, z * z);
+    }
+    barrier();
+
+    for (int i = int(gl_LocalInvocationIndex); i < 18 * 16; i += 16 * 16) {
+        ivec2 p = ivec2(i % 16, i / 16);
+        vec2 sum = vec2(0);
+        for (int k = 0; k < 3; ++k) sum += weights[k] * tile[p.y][p.x + k];
+        horizontal[p.y][p.x] = sum;
+    }
+    barrier();
+
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    ivec2 pixel = origin + local;
+    if (any(greaterThanEqual(pixel, extent))) return;
+    vec2 sum = vec2(0);
+    for (int k = 0; k < 3; ++k) sum += weights[k] * horizontal[local.y + k][local.x];
+    imageStore(filteredMoments, ivec3(pixel, 0), vec4(sum.x));
+    imageStore(filteredMoments, ivec3(pixel, 1), vec4(sum.y));
+}

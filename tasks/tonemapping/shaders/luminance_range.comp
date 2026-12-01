@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "tonemapping.glsl"
+
+layout(local_size_x = groupWidth, local_size_y = groupWidth) in;
+layout(set = 0, binding = 0) uniform sampler2D hdr;
+layout(std430, set = 0, binding = 1) buffer LuminanceRange {
+    uint minimum;
+    uint maximum;
+} bounds;
+layout(push_constant) uniform Settings {
+    uint useShared;
+} settings;
+
+shared uint localMin[groupSize];
+shared uint localMax[groupSize];
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    bool inside = all(lessThan(pixel, textureSize(hdr, 0)));
+
+    uint value = inside
+        ? floatBitsToUint(Luminance(texelFetch(hdr, pixel, 0).rgb))
+        : 0u;
+    if (settings.useShared == 0u) {
+        if (inside) {
+            atomicMin(bounds.minimum, value);
+            atomicMax(bounds.maximum, value);
+        }
+        return;
+    }
+
+    uint lane = gl_LocalInvocationIndex;
+    localMin[lane] = inside ? value : 0xffffffffu;
+    localMax[lane] = value;
+    barrier();
+    for (uint stride = groupSize / 2u; stride > 0u; stride /= 2u) {
+        if (lane < stride) {
+            localMin[lane] = min(localMin[lane], localMin[lane + stride]);
+            localMax[lane] = max(localMax[lane], localMax[lane + stride]);
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        atomicMin(bounds.minimum, localMin[0]);
+        atomicMax(bounds.maximum, localMax[0]);
+    }
+}
